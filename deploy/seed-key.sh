@@ -5,7 +5,7 @@
 set -e
 
 # The employee's existing API key from OpenClaw config
-EMPLOYEE_KEY="emp_0cf84135e0c4568060d6e1fadb8cedac4fbf5a7f6919148b"
+EMPLOYEE_KEY="${GREED_API_KEY:?set GREED_API_KEY}"
 
 echo "Seeding Employee #001 API key into greed-compute..."
 

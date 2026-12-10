@@ -76,6 +76,17 @@ async fn main() {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
+    match runtime::sandbox_self_test() {
+        Ok(runtime::SandboxMode::Jailed) => tracing::info!("Sandbox: nsjail self-test passed"),
+        Ok(runtime::SandboxMode::Unsandboxed) => {
+            tracing::warn!("Sandbox: RUNNING UNSANDBOXED (GREED_ALLOW_UNSANDBOXED=1). Never use this in production.")
+        }
+        Err(e) => {
+            tracing::error!("{}", e);
+            std::process::exit(1);
+        }
+    }
+
     let db = Database::new("greed-compute.db").expect("Failed to initialize database");
     db.migrate().expect("Failed to run database migrations");
 

@@ -2,7 +2,7 @@
 # greed-compute benchmark — run on VPS
 set -e
 
-API_KEY="emp_0cf84135e0c4568060d6e1fadb8cedac4fbf5a7f6919148b"
+API_KEY="${GREED_API_KEY:?set GREED_API_KEY}"
 BASE="http://localhost:8080"
 
 echo "=== greed-compute Benchmark ==="

@@ -1,5 +1,5 @@
 GREED-COMPUTE v1
-base=https://compute.deep-ml.com/v1
+base={PUBLIC_URL}/v1
 auth=header:X-API-Key
 auth-setup=Sign in at https://greed-compute-ui.vercel.app/login (GitHub OAuth)
 format=json content-type=application/json

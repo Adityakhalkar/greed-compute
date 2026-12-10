@@ -448,7 +448,7 @@ async fn create_checkpoint(
             "limit_mb": limit_mb,
             "plan": key_info.tier,
             "fix": "Delete old checkpoints or upgrade your plan",
-            "upgrade": "https://compute.deep-ml.com/billing"
+            "upgrade": crate::api::auth::upgrade_url()
         })));
     }
 
@@ -661,11 +661,17 @@ use axum::http::header;
 
 const CUNTEXT_INDEX: &str = include_str!("../../docs/cuntext/index.cuntext");
 
+/// Public API origin agents should call, e.g. https://api.example.com. Set GREED_PUBLIC_URL.
+fn render_cuntext_index() -> String {
+    let base = std::env::var("GREED_PUBLIC_URL").unwrap_or_else(|_| "https://YOUR-API-HOST".into());
+    CUNTEXT_INDEX.replace("{PUBLIC_URL}", base.trim_end_matches('/'))
+}
+
 async fn cuntext_index() -> Response {
     axum::response::Response::builder()
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(header::CACHE_CONTROL, "public, max-age=3600")
-        .body(axum::body::Body::from(CUNTEXT_INDEX))
+        .body(axum::body::Body::from(render_cuntext_index()))
         .unwrap()
 }
 

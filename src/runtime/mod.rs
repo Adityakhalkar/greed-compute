@@ -42,6 +42,45 @@ fn nsjail_available() -> bool {
         .unwrap_or(false)
 }
 
+/// GREED_ALLOW_UNSANDBOXED=1 lets workers run without nsjail. Local dev only (nsjail is Linux-only).
+fn unsandboxed_allowed() -> bool {
+    std::env::var("GREED_ALLOW_UNSANDBOXED").as_deref() == Ok("1")
+}
+
+#[derive(Debug, PartialEq)]
+pub enum SandboxMode {
+    Jailed,
+    Unsandboxed,
+}
+
+const NO_SANDBOX_ERR: &str =
+    "nsjail not found: refusing to run user code unsandboxed (set GREED_ALLOW_UNSANDBOXED=1 for local dev only)";
+
+fn decide_sandbox(nsjail: bool, allow_unsandboxed: bool) -> Result<SandboxMode, String> {
+    match (nsjail, allow_unsandboxed) {
+        (true, _) => Ok(SandboxMode::Jailed),
+        (false, true) => Ok(SandboxMode::Unsandboxed),
+        (false, false) => Err(NO_SANDBOX_ERR.into()),
+    }
+}
+
+/// Startup check: decide the sandbox mode and, when jailed, prove nsjail can actually
+/// create its namespaces on this host (it fails on hosts that forbid them).
+pub fn sandbox_self_test() -> Result<SandboxMode, String> {
+    let mode = decide_sandbox(nsjail_available(), unsandboxed_allowed())?;
+    if mode == SandboxMode::Jailed {
+        let status = std::process::Command::new("nsjail")
+            .args(["--mode", "o", "--log", "/dev/null", "--chroot", "/", "--disable_proc"])
+            .args(["--", "/bin/true"])
+            .status()
+            .map_err(|e| format!("nsjail self-test could not run: {}", e))?;
+        if !status.success() {
+            return Err(format!("nsjail self-test failed ({}): namespaces unavailable on this host?", status));
+        }
+    }
+    Ok(mode)
+}
+
 fn spawn_direct(
     workspace: &PathBuf,
     worker_path: &str,
@@ -113,10 +152,9 @@ impl PythonRuntime {
         worker_path: &str,
         python_path: &str,
     ) -> Result<Self, String> {
-        let mut child = if nsjail_available() {
-            spawn_jailed(workspace, worker_path, python_path)?
-        } else {
-            spawn_direct(workspace, worker_path, python_path)?
+        let mut child = match decide_sandbox(nsjail_available(), unsandboxed_allowed())? {
+            SandboxMode::Jailed => spawn_jailed(workspace, worker_path, python_path)?,
+            SandboxMode::Unsandboxed => spawn_direct(workspace, worker_path, python_path)?,
         };
 
         let stdin = child.stdin.take().ok_or("Failed to capture worker stdin")?;
@@ -491,5 +529,18 @@ impl PythonRuntime {
             Ok(Some(_)) => false, // exited
             Err(_) => false,      // error checking
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_runs_unsandboxed_without_opt_in() {
+        assert_eq!(decide_sandbox(true, false), Ok(SandboxMode::Jailed));
+        assert_eq!(decide_sandbox(true, true), Ok(SandboxMode::Jailed));
+        assert_eq!(decide_sandbox(false, true), Ok(SandboxMode::Unsandboxed));
+        assert!(decide_sandbox(false, false).is_err());
     }
 }

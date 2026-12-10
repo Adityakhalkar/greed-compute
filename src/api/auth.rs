@@ -11,6 +11,12 @@ use std::{sync::Arc, time::{Duration, Instant}};
 use crate::AppState;
 use crate::billing::PlanLimits;
 
+/// Where 429/limit errors point users to upgrade. Override with GREED_UPGRADE_URL.
+pub fn upgrade_url() -> String {
+    std::env::var("GREED_UPGRADE_URL")
+        .unwrap_or_else(|_| "https://greed-compute-ui.vercel.app/upgrade".into())
+}
+
 /// Auth + rate limiting middleware.
 ///
 /// - Validates x-api-key
@@ -107,7 +113,7 @@ pub async fn auth_middleware(
                     "plan": key_info.tier,
                     "limit": limits.requests_per_minute,
                     "window": "60s",
-                    "upgrade": "https://compute.deep-ml.com/billing"
+                    "upgrade": upgrade_url()
                 })),
             ).into_response());
         }
@@ -130,7 +136,7 @@ pub async fn auth_middleware(
                     "limit": limits.executions_per_day,
                     "used": usage.exec_count,
                     "resets": "midnight UTC",
-                    "upgrade": "https://compute.deep-ml.com/billing"
+                    "upgrade": upgrade_url()
                 })),
             ).into_response());
         }
@@ -148,7 +154,7 @@ pub async fn auth_middleware(
                     "limit": limits.swarms_per_day,
                     "used": usage.swarm_count,
                     "resets": "midnight UTC",
-                    "upgrade": "https://compute.deep-ml.com/billing"
+                    "upgrade": upgrade_url()
                 })),
             ).into_response());
         }
