@@ -206,6 +206,8 @@ struct ExecuteResponse {
     plots: Vec<String>,
     /// HTML table when the last expression was a DataFrame or Series
     html: Option<String>,
+    /// Short model-facing text (trimmed output, short traceback); send this to LLMs
+    summary: Option<String>,
 }
 
 async fn execute_code(
@@ -239,6 +241,7 @@ async fn execute_code(
         duration_ms: result.duration_ms,
         plots: result.plots,
         html: result.html,
+        summary: result.summary,
     }))
 }
 
@@ -279,6 +282,7 @@ async fn execute_code_stream(
             "duration_ms": result.duration_ms,
             "plots": result.plots,
             "html": result.html,
+            "summary": result.summary,
         });
         let _ = tx.send(final_json.to_string()).await;
     });

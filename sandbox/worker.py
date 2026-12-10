@@ -344,18 +344,103 @@ def _split_last_expr(code):
     if not isinstance(last, ast.Expr):
         return code, None
 
-    # Split the source at the last statement's line
+    # Split the source where the last statement starts. Cut mid-line too, so
+    # `plt.plot(x); plt.show()` runs the first part and evaluates only the last.
     lines = code.splitlines(keepends=True)
     last_line = last.lineno - 1  # ast lines are 1-indexed
-    body_code = "".join(lines[:last_line])
-    expr_code = "".join(lines[last_line:])
+    head = lines[last_line].encode()[:last.col_offset].decode()  # col_offset counts UTF-8 bytes
+    body_code = "".join(lines[:last_line]) + head
+    expr_code = lines[last_line][len(head):] + "".join(lines[last_line + 1:])
     return body_code, expr_code
+
+
+# ── Model-facing summary ─────────────────────────────────────────────────────
+# Agents pay for every token a tool returns, again on every later turn. `summary`
+# is the short text the MCP servers send to the model; the full stdout, html and
+# plots stay in their own fields for REST clients and the UI.
+
+_SUMMARY_LINES = 15     # lines kept from each end of long stdout
+_SUMMARY_CHARS = 4000   # cap for any one part (very long lines, big reprs)
+_saved_outputs = 0
+
+
+def _clip(text, limit=_SUMMARY_CHARS):
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return f"{text[:half]}\n[... {len(text) - limit} chars omitted ...]\n{text[-half:]}"
+
+
+def _trim_stdout(stdout):
+    """Head and tail of long output; the full text is saved in the workspace."""
+    global _saved_outputs
+    text = stdout.rstrip("\n")
+    lines = text.split("\n")
+    long_by_lines = len(lines) > 2 * _SUMMARY_LINES + 5
+    if not long_by_lines and len(text) <= _SUMMARY_CHARS:
+        return text
+    if long_by_lines:
+        omitted = len(lines) - 2 * _SUMMARY_LINES
+        text = "\n".join(lines[:_SUMMARY_LINES] + [f"[... {omitted} lines omitted ...]"] + lines[-_SUMMARY_LINES:])
+    text = _clip(text)
+    if os.environ.get("GREED_WORKSPACE"):  # cwd is the session workspace
+        _saved_outputs += 1
+        path = os.path.join(".greed", f"stdout-{_saved_outputs}.txt")
+        try:
+            os.makedirs(".greed", exist_ok=True)
+            with open(path, "w") as f:
+                f.write(stdout)
+            text += f"\n[full output: {path}]"
+        except OSError:
+            pass
+    return text
+
+
+def _short_traceback(exc):
+    """Where in the user's code it failed, plus the exception itself."""
+    te = traceback.TracebackException.from_exception(exc)
+    user = [f"line {f.lineno}" + ("" if f.name == "<module>" else f" in {f.name}")
+            for f in te.stack if f.filename == "<string>"]
+    where = f"at {', '.join(user)}\n" if user else ""
+    return _clip(where + "".join(te.format_exception_only()).strip())
+
+
+def _frame_summary(obj):
+    pd = _preloaded_pd
+    n = len(obj)
+    if isinstance(obj, pd.DataFrame):
+        head = f"DataFrame: {n} rows x {obj.shape[1]} columns"
+        cols = ", ".join(f"{c} {t}" for c, t in obj.dtypes.astype(str).items())
+        head += "\n" + _clip(f"columns: {cols}", 1000)
+    else:
+        head = f"Series: {n} rows, dtype {obj.dtype}"
+    shown = obj if n <= 10 else obj.head(5)
+    with pd.option_context("display.width", 120, "display.max_columns", 12):
+        body = _clip(shown.to_string())
+    more = f"\n[... {n - 5} more rows]" if n > 10 else ""
+    return f"{head}\n{body}{more}"
+
+
+def _summary(stdout, frame, error_short, n_plots):
+    # Non-DataFrame results are already printed into stdout, so they are not repeated.
+    parts = []
+    if stdout.strip():
+        parts.append(_trim_stdout(stdout))
+    if frame is not None:
+        parts.append(_frame_summary(frame))
+    if error_short:
+        parts.append(f"error: {error_short}")
+    if n_plots:
+        parts.append(f"[{n_plots} plot{'s' if n_plots > 1 else ''} attached as image{'s' if n_plots > 1 else ''}]")
+    return "\n\n".join(parts) or "(no output)"
 
 
 def handle_execute(code, session_globals, streaming=False):
     timeout = get_cpu_timeout()
     start = time.monotonic()
     error = None
+    error_short = None
+    frame = None
     html = None
     eval_result_repr = None
     plot_store = []
@@ -387,13 +472,15 @@ def handle_execute(code, session_globals, streaming=False):
                 exec(body_code, session_globals)  # noqa: S102
 
             if expr_code:
-                result = eval(expr_code, session_globals)  # noqa: S307
+                # Pad with the body's newlines so error line numbers match the submitted code
+                result = eval("\n" * body_code.count("\n") + expr_code, session_globals)  # noqa: S307
                 if result is not None:
                     # DataFrame / Series → return HTML table instead of repr
                     if _preloaded_pd is not None and isinstance(
                         result, (_preloaded_pd.DataFrame, _preloaded_pd.Series)
                     ):
                         html = result.to_html()
+                        frame = result
                     else:
                         eval_result_repr = repr(result)
                         print(eval_result_repr)
@@ -413,18 +500,25 @@ def handle_execute(code, session_globals, streaming=False):
             sys.stdout = old_stdout
             sys.stderr = old_stderr
     except ExecutionTimeout:
-        error = f"Execution timed out after {timeout}s"
-    except Exception:
+        error = error_short = f"Execution timed out after {timeout}s"
+    except Exception as exc:
         # Full traceback with line numbers
         error = traceback.format_exc().strip()
+        error_short = _short_traceback(exc)
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old_handler)
 
     duration_ms = int((time.monotonic() - start) * 1000)
+    stdout = captured.getvalue()
+    try:
+        summary = _summary(stdout, frame, error_short, len(plot_store))
+    except Exception:
+        summary = None  # clients fall back to the full fields; never lose the result
     emit({
         "type": "result",
-        "stdout": captured.getvalue(),
+        "stdout": stdout,
+        "summary": summary,
         "result": eval_result_repr,
         "error": error,
         "duration_ms": duration_ms,

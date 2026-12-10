@@ -246,6 +246,16 @@ async fn dispatch(
             let result = runtime.execute(code).await;
             drop(runtime);
 
+            // Short worker summary + plots as image blocks: the model sees the
+            // plots, and pays image tokens instead of base64-as-text.
+            if let Some(summary) = &result.summary {
+                let mut content = vec![json!({ "type": "text", "text": summary })];
+                for png in &result.plots {
+                    content.push(json!({ "type": "image", "data": png, "mimeType": "image/png" }));
+                }
+                return json!({ "content": content, "isError": result.error.is_some() });
+            }
+
             let mut parts = Vec::new();
             if !result.stdout.is_empty() {
                 parts.push(format!("stdout:\n{}", result.stdout.trim_end()));

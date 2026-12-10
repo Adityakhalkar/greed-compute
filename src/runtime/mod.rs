@@ -14,6 +14,8 @@ pub struct ExecutionResult {
     pub plots: Vec<String>,
     /// HTML string when the last expression was a DataFrame or Series
     pub html: Option<String>,
+    /// Short model-facing text from the worker: trimmed output, short traceback
+    pub summary: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -212,6 +214,7 @@ impl PythonRuntime {
                 duration_ms: 0,
                 plots: vec![],
                 html: None,
+                summary: None,
             };
         }
         if let Err(e) = self.stdin.flush().await {
@@ -222,6 +225,7 @@ impl PythonRuntime {
                 duration_ms: 0,
                 plots: vec![],
                 html: None,
+                summary: None,
             };
         }
 
@@ -237,6 +241,7 @@ impl PythonRuntime {
                 duration_ms: 0,
                 plots: vec![],
                 html: None,
+                summary: None,
             },
             Ok(Ok(_)) => {
                 match serde_json::from_str::<serde_json::Value>(line.trim()) {
@@ -277,6 +282,7 @@ impl PythonRuntime {
                             .and_then(|v| {
                                 if v.is_null() { None } else { v.as_str().map(|s| s.to_string()) }
                             }),
+                        summary: msg.get("summary").and_then(|v| v.as_str()).map(|s| s.to_string()),
                     },
                     Err(e) => ExecutionResult {
                         stdout: String::new(),
@@ -285,6 +291,7 @@ impl PythonRuntime {
                         duration_ms: 0,
                         plots: vec![],
                         html: None,
+                        summary: None,
                     },
                 }
             }
@@ -295,6 +302,7 @@ impl PythonRuntime {
                 duration_ms: 0,
                 plots: vec![],
                 html: None,
+                summary: None,
             },
             Err(_) => ExecutionResult {
                 stdout: String::new(),
@@ -303,6 +311,7 @@ impl PythonRuntime {
                 duration_ms: 35_000,
                 plots: vec![],
                 html: None,
+                summary: None,
             },
         }
     }
@@ -335,6 +344,7 @@ impl PythonRuntime {
                 duration_ms: 0,
                 plots: vec![],
                 html: None,
+                summary: None,
             };
         }
 
@@ -352,6 +362,7 @@ impl PythonRuntime {
                         duration_ms: 0,
                         plots: vec![],
                         html: None,
+                        summary: None,
                     };
                 }
                 Ok(Ok(_)) => {
@@ -373,6 +384,7 @@ impl PythonRuntime {
                                         .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
                                         .unwrap_or_default(),
                                     html: msg.get("html").and_then(|v| if v.is_null() { None } else { v.as_str().map(|s| s.to_string()) }),
+                                    summary: msg.get("summary").and_then(|v| v.as_str()).map(|s| s.to_string()),
                                 };
                             }
                             _ => {}
@@ -387,6 +399,7 @@ impl PythonRuntime {
                         duration_ms: 35_000,
                         plots: vec![],
                         html: None,
+                        summary: None,
                     };
                 }
             }

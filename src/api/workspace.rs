@@ -73,6 +73,7 @@ pub struct ExecuteResponse {
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
     pub duration_ms: u64,
+    pub summary: Option<String>,
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -265,6 +266,7 @@ pub async fn execute_in_workspace(
         result: result_value,
         error: exec_result.error,
         duration_ms,
+        summary: exec_result.summary,
     })
     .into_response()
 }
