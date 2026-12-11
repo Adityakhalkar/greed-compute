@@ -421,6 +421,7 @@ dependencies = [
  "dashmap",
  "hex",
  "hmac",
+ "libc",
  "regex",
  "reqwest",
  "rusqlite",

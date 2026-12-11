@@ -18,11 +18,9 @@ import time
 import signal
 import traceback
 import builtins
+import importlib
 import resource
 
-# Capture subprocess BEFORE it gets neutered — used internally for pip only.
-# User code never gets access to this reference.
-import subprocess as _pip_subprocess
 
 # ── Blocked modules ──────────────────────────────────────────────────────────
 
@@ -236,61 +234,11 @@ def handle_clear(session_globals):
     emit({"type": "cleared"})
 
 
-# Only allow safe package name characters — prevents command injection.
-_SAFE_PACKAGE_RE = re.compile(r'^[A-Za-z0-9_\-\.\[\]~=<>!]+$')
-
-# GPU-heavy libraries blocked on CPU-only tier.
-# These require CUDA and are too large for this instance.
-_BLOCKED_PACKAGES = frozenset({
-    "torch", "pytorch", "torchvision", "torchaudio", "torchtext",
-    "tensorflow", "tensorflow-gpu", "tensorflow-cpu", "tf-nightly",
-    "jax", "jaxlib",
-    "cupy", "cupy-cuda11x", "cupy-cuda12x",
-    "paddle", "paddlepaddle", "paddlepaddle-gpu",
-    "mxnet", "mxnet-cu112",
-    "onnxruntime-gpu",
-    "nvidia-cuda-runtime-cu12", "nvidia-cublas-cu12",
-})
-
-def _base_package_name(pkg):
-    """Extract bare package name from a specifier like 'numpy>=1.0' or 'torch==2.0'."""
-    return re.split(r'[=<>!~\[]', pkg)[0].lower().replace("_", "-")
-
 def handle_install(packages):
-    """Install packages into the sandbox venv via pip."""
-    if not packages:
-        emit({"type": "install_result", "stdout": "", "error": "No packages specified"})
-        return
-
-    # Validate every package name before passing to pip
-    for pkg in packages:
-        if not _SAFE_PACKAGE_RE.match(pkg):
-            emit({"type": "install_result", "stdout": "", "error": f"Invalid package name: '{pkg}'"})
-            return
-        if _base_package_name(pkg) in _BLOCKED_PACKAGES:
-            emit({"type": "install_result", "stdout": "",
-                  "error": f"'{_base_package_name(pkg)}' requires a GPU instance and is not available on the CPU tier. GPU support is coming soon."})
-            return
-
-    start = time.monotonic()
-    try:
-        proc = _pip_subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--quiet", "--no-warn-script-location"] + packages,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        output = proc.stdout + proc.stderr
-        error = None if proc.returncode == 0 else f"pip exited with code {proc.returncode}"
-    except _pip_subprocess.TimeoutExpired:
-        output = ""
-        error = "pip install timed out after 120s"
-    except Exception as e:
-        output = ""
-        error = str(e)
-
-    duration_ms = int((time.monotonic() - start) * 1000)
-    emit({"type": "install_result", "stdout": output, "error": error, "duration_ms": duration_ms})
+    """The server pip-installs wheels into a read-only dir on PYTHONPATH (no network in
+    the jail); the worker only has to notice the new modules."""
+    importlib.invalidate_caches()
+    emit({"type": "install_result", "stdout": "", "error": None, "duration_ms": 0})
 
 
 def handle_checkpoint(path, session_globals):
@@ -508,6 +456,8 @@ def handle_execute(code, session_globals, streaming=False):
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old_handler)
+        if _preloaded_plt is not None:
+            _preloaded_plt.close("all")  # a figure left by a failed step must not leak into the next result
 
     duration_ms = int((time.monotonic() - start) * 1000)
     stdout = captured.getvalue()

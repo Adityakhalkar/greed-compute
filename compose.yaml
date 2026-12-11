@@ -1,0 +1,30 @@
+# docker compose up -d --build   (reads .env; see deploy/env.example)
+services:
+  api:
+    build: .
+    restart: unless-stopped
+    # nsjail creates namespaces for every worker; it needs these privileges.
+    privileged: true
+    env_file: .env
+    volumes:
+      - data:/data
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      GREED_DOMAIN: ${GREED_DOMAIN:?set GREED_DOMAIN in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    depends_on:
+      - api
+
+volumes:
+  data:
+  caddy:

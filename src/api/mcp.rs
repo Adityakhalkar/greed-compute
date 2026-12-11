@@ -185,7 +185,10 @@ async fn dispatch(
                 .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect::<Vec<_>>());
             let checkpoint_id = args.get("checkpoint_id").and_then(|v| v.as_str()).map(|s| s.to_string());
 
-            let session = match state.sessions.create_session(ttl).await {
+            if let Some(e) = crate::api::auth::session_limit_error(state, api_key) {
+                return tool_err(e["error"].as_str().unwrap_or("Session limit reached").to_string());
+            }
+            let session = match state.sessions.create_session_for_key(ttl, Some(api_key.to_string()), None).await {
                 Ok(s) => s,
                 Err(e) => return tool_err(format!("Failed to create session: {}", e)),
             };
@@ -233,7 +236,7 @@ async fn dispatch(
                 None => return tool_err("Missing code"),
             };
 
-            let session = match state.sessions.get_session(session_id) {
+            let session = match state.sessions.get_owned(session_id, api_key) {
                 Some(s) => s,
                 None => return tool_err(format!("Session '{}' not found or expired", session_id)),
             };
@@ -242,9 +245,13 @@ async fn dispatch(
                 Ok(r) => r,
                 Err(_) => return tool_err("Session is busy — another execution is running"),
             };
+            if let Some(e) = crate::api::auth::exec_quota_error(state, api_key) {
+                return tool_err(e["error"].as_str().unwrap_or("Daily execution quota exceeded").to_string());
+            }
             session.touch();
             let result = runtime.execute(code).await;
             drop(runtime);
+            state.db.record_usage_event(api_key, "execute", Some(session_id), None, result.duration_ms as i64);
 
             // Short worker summary + plots as image blocks: the model sees the
             // plots, and pays image tokens instead of base64-as-text.
@@ -290,7 +297,7 @@ async fn dispatch(
                 None => return tool_err("Missing packages"),
             };
 
-            let session = match state.sessions.get_session(session_id) {
+            let session = match state.sessions.get_owned(session_id, api_key) {
                 Some(s) => s,
                 None => return tool_err("Session not found"),
             };
@@ -317,7 +324,7 @@ async fn dispatch(
             };
             let webhook_url = args.get("webhook_url").and_then(|v| v.as_str());
 
-            let session = match state.sessions.get_session(session_id) {
+            let session = match state.sessions.get_owned(session_id, api_key) {
                 Some(s) => s,
                 None => return tool_err("Session not found"),
             };
@@ -395,7 +402,7 @@ async fn dispatch(
                 Some(s) => s,
                 None => return tool_err("Missing session_id"),
             };
-            if state.sessions.terminate_session(session_id) {
+            if state.sessions.get_owned(session_id, api_key).is_some() && state.sessions.terminate_session(session_id) {
                 text(format!("Session '{}' terminated.", session_id))
             } else {
                 tool_err(format!("Session '{}' not found", session_id))
@@ -407,7 +414,7 @@ async fn dispatch(
                 Some(s) => s,
                 None => return tool_err("Missing session_id"),
             };
-            let session = match state.sessions.get_session(session_id) {
+            let session = match state.sessions.get_owned(session_id, api_key) {
                 Some(s) => s,
                 None => return tool_err("Session not found"),
             };
@@ -454,7 +461,7 @@ async fn dispatch(
                 Some(r) => r,
                 None => return tool_err(format!("Checkpoint '{}' not found", checkpoint_id)),
             };
-            let session = match state.sessions.get_session(session_id) {
+            let session = match state.sessions.get_owned(session_id, api_key) {
                 Some(s) => s,
                 None => return tool_err("Session not found"),
             };

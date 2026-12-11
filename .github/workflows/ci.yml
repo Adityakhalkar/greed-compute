@@ -1,0 +1,25 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    # Same CPU architecture as the Oracle Ampere server
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        run: cargo test
+      - name: Build image
+        run: docker build -t greed-compute .
+      - name: Start server
+        run: |
+          docker run -d --name api --privileged -p 8080:8080 \
+            -e GREED_ADMIN_KEY=ci-admin greed-compute
+          for i in $(seq 60); do curl -sf localhost:8080/v1/health && break; sleep 2; done
+      - name: End-to-end (jail, ownership, limits, files, checkpoints)
+        run: python3 bench/e2e_server.py http://127.0.0.1:8080 ci-admin
+      - name: Server logs
+        if: always()
+        run: docker logs api 2>&1 | tail -100

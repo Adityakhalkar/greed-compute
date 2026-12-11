@@ -1,0 +1,9 @@
+# Automatic HTTPS for the API domain (Let's Encrypt).
+{$GREED_DOMAIN} {
+	reverse_proxy api:8080 {
+		flush_interval -1  # stream SSE output as it arrives
+	}
+	request_body {
+		max_size 50MB
+	}
+}

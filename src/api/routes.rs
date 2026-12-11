@@ -101,8 +101,14 @@ async fn create_session(
     let template = body.template.as_deref()
         .and_then(SessionTemplate::from_str)
         .unwrap_or(SessionTemplate::Blank);
+    if let Some(limit_err) = api_key.as_deref().and_then(|k| crate::api::auth::session_limit_error(&state, k)) {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(limit_err));
+    }
     let session = match state.sessions.create_session_for_key(body.ttl_seconds, api_key, Some(template)).await {
         Ok(info) => info,
+        Err(e) if e == crate::sandbox::CAPACITY_ERR => {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "error": e })));
+        }
         Err(e) => {
             tracing::error!(error = %e, "Failed to create session");
             return (
@@ -165,8 +171,9 @@ async fn create_session(
 async fn terminate_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    if state.sessions.terminate_session(&id) {
+    if owned_session(&state, &id, &headers).is_ok() && state.sessions.terminate_session(&id) {
         (
             StatusCode::OK,
             Json(serde_json::json!({ "deleted": true })),
@@ -182,7 +189,9 @@ async fn terminate_session(
 async fn session_status(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    owned_session(&state, &id, &headers)?;
     match state.sessions.get_session_status(&id) {
         Some(status) => Ok(Json(serde_json::json!(status))),
         None => Err(StatusCode::NOT_FOUND),
@@ -216,10 +225,7 @@ async fn execute_code(
     headers: HeaderMap,
     Json(body): Json<ExecuteRequest>,
 ) -> Result<Json<ExecuteResponse>, StatusCode> {
-    let session = state
-        .sessions
-        .get_session(&id)
-        .ok_or(StatusCode::NOT_FOUND)?;
+    let session = owned_session(&state, &id, &headers)?;
 
     // Non-blocking try_lock — if the session is already executing, return 423
     // immediately instead of queuing. Matches Jupyter's "kernel busy" behavior.
@@ -251,7 +257,7 @@ async fn execute_code_stream(
     headers: HeaderMap,
     Json(body): Json<ExecuteRequest>,
 ) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
-    let session = state.sessions.get_session(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let session = owned_session(&state, &id, &headers)?;
 
     // 423 if already executing — check then immediately release so the spawned task can lock
     if session.runtime.try_lock().is_err() {
@@ -304,9 +310,10 @@ struct InstallRequest {
 async fn install_packages(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<InstallRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let session = state.sessions.get_session(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let session = owned_session(&state, &id, &headers)?;
 
     let mut runtime = session.runtime.try_lock().map_err(|_| StatusCode::from_u16(423).unwrap())?;
     let (stdout, error, duration_ms) = runtime.install_packages(&body.packages).await;
@@ -333,7 +340,7 @@ async fn execute_code_async(
     Json(body): Json<AsyncExecuteRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let api_key = api_key_from_headers(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let session = state.sessions.get_session(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let session = owned_session(&state, &id, &headers)?;
 
     let job_id = uuid::Uuid::new_v4().to_string();
     state.db.create_job(&job_id, &id, &api_key, &body.code, body.webhook_url.as_deref())
@@ -416,6 +423,12 @@ fn checkpoint_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(base)
 }
 
+/// The session if the caller's key owns it. Other keys get 404, as if it didn't exist.
+fn owned_session(state: &AppState, id: &str, headers: &HeaderMap) -> Result<Arc<crate::sandbox::Session>, StatusCode> {
+    let key = api_key_from_headers(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    state.sessions.get_owned(id, &key).ok_or(StatusCode::NOT_FOUND)
+}
+
 fn api_key_from_headers(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-api-key")
@@ -437,7 +450,7 @@ async fn create_checkpoint(
     use crate::billing::PlanLimits;
 
     let api_key = api_key_from_headers(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let session = state.sessions.get_session(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let session = owned_session(&state, &id, &headers)?;
 
     // ── Storage quota check ───────────────────────────────────────────────────
     let key_info = state.db.validate_api_key(&api_key).ok_or(StatusCode::UNAUTHORIZED)?;
@@ -491,7 +504,7 @@ async fn restore_checkpoint(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let api_key = api_key_from_headers(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let session = state.sessions.get_session(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let session = owned_session(&state, &id, &headers)?;
 
     let record = state.db.get_checkpoint(&checkpoint_id, &api_key)
         .ok_or(StatusCode::NOT_FOUND)?;
@@ -544,12 +557,10 @@ struct UploadFileRequest {
 async fn upload_file(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<UploadFileRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let session = state
-        .sessions
-        .get_session(&id)
-        .ok_or(StatusCode::NOT_FOUND)?;
+    let session = owned_session(&state, &id, &headers)?;
 
     // Validate filename — prevent path traversal
     let filename = std::path::Path::new(&body.filename)
@@ -564,10 +575,8 @@ async fn upload_file(
     )
     .map_err(|_| StatusCode::BAD_REQUEST)?;
 
-    let file_path = session.workspace.join(&filename);
-    tokio::fs::write(&file_path, &content)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    crate::runtime::write_workspace_file(&session.workspace, &filename, &content)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
 
     Ok(Json(serde_json::json!({
         "uploaded": filename,
@@ -578,11 +587,9 @@ async fn upload_file(
 async fn read_file(
     State(state): State<Arc<AppState>>,
     Path((id, filename)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let session = state
-        .sessions
-        .get_session(&id)
-        .ok_or(StatusCode::NOT_FOUND)?;
+    let session = owned_session(&state, &id, &headers)?;
 
     // Validate filename
     let safe_filename = std::path::Path::new(&filename)
@@ -590,15 +597,8 @@ async fn read_file(
         .and_then(|f| f.to_str())
         .ok_or(StatusCode::BAD_REQUEST)?;
 
-    let file_path = session.workspace.join(safe_filename);
-
-    if !file_path.exists() {
-        return Err(StatusCode::NOT_FOUND);
-    }
-
-    let content = tokio::fs::read(&file_path)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let content = crate::runtime::read_workspace_file(&session.workspace, safe_filename)
+        .map_err(|_| StatusCode::NOT_FOUND)?;
 
     let encoded = base64::Engine::encode(
         &base64::engine::general_purpose::STANDARD,
@@ -652,7 +652,8 @@ async fn revoke_api_key(
     Path(key): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     if state.db.revoke_api_key(&key) {
-        (StatusCode::OK, Json(serde_json::json!({ "revoked": true, "key": key })))
+        let sessions_ended = state.sessions.terminate_for_key(&key);
+        (StatusCode::OK, Json(serde_json::json!({ "revoked": true, "key": key, "sessions_ended": sessions_ended })))
     } else {
         (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "key not found" })))
     }
@@ -792,7 +793,10 @@ async fn github_oauth_callback(
     // If state contains a CLI redirect_uri (starts with http://localhost), redirect there
     // Otherwise redirect to the frontend dashboard
     let redirect_base = match &query.state {
-        Some(s) if s.starts_with("http://localhost") => s.to_string(),
+        // Only a CLI listening on this machine; "http://localhost.evil.com" must not match
+        Some(s) if reqwest::Url::parse(s).is_ok_and(|u| {
+            u.scheme() == "http" && matches!(u.host_str(), Some("localhost" | "127.0.0.1"))
+        }) => s.to_string(),
         _ => format!("{}/dashboard", frontend_url),
     };
 

@@ -1,0 +1,8 @@
+target
+.venv
+*.db
+*.db-*
+bench
+docs/plans
+deploy
+.git

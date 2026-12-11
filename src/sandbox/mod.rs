@@ -34,22 +34,17 @@ impl SessionTemplate {
         }
     }
 
-    pub fn packages(&self) -> &[&str] {
-        match self {
-            Self::DataScience => &["numpy", "pandas", "matplotlib", "scikit-learn", "scipy"],
-            Self::MachineLearning => &["torch", "transformers", "datasets", "accelerate"],
-            Self::WebScraping => &["requests", "httpx", "beautifulsoup4", "lxml"],
-            Self::Blank => &[],
-        }
-    }
-
+    /// Warm a template worker by importing its packages (they ship in the image; the
+    /// jail has no network for pip). Session globals are cleared on hand-out; the
+    /// modules stay loaded.
     pub fn install_code(&self) -> Option<String> {
-        let pkgs = self.packages();
-        if pkgs.is_empty() { return None; }
-        Some(format!(
-            "import subprocess as _sp\n_sp.run(['pip','install','-q',{}], check=True)\ndel _sp",
-            pkgs.iter().map(|p| format!("'{}'", p)).collect::<Vec<_>>().join(",")
-        ))
+        let modules: &[&str] = match self {
+            Self::DataScience => &["numpy", "pandas", "matplotlib", "sklearn", "scipy"],
+            Self::MachineLearning => &["torch", "transformers", "datasets", "accelerate"],
+            Self::WebScraping => &["requests", "httpx", "bs4", "lxml"],
+            Self::Blank => &[],
+        };
+        (!modules.is_empty()).then(|| format!("import {}", modules.join(", ")))
     }
 
     pub fn name(&self) -> &str {
@@ -60,6 +55,20 @@ impl SessionTemplate {
             Self::Blank => "blank",
         }
     }
+}
+
+/// Longest TTL a caller may ask for; activity renews it.
+const MAX_TTL_SECS: i64 = 3600;
+pub const CAPACITY_ERR: &str = "Server at capacity, try again shortly";
+
+/// Live sessions across all keys. Each one holds a Python process (~100-500 MB),
+/// so this is sized to the machine: GREED_MAX_SESSIONS.
+fn max_sessions() -> usize {
+    std::env::var("GREED_MAX_SESSIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
+}
+
+fn new_workspace() -> PathBuf {
+    std::env::temp_dir().join("greed-compute").join("ws").join(Uuid::new_v4().to_string())
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -150,13 +159,8 @@ impl SessionManager {
         if needed == 0 { return; }
 
         tracing::info!(template = template.name(), needed, "Pre-warming template pool");
-        let workspace = std::env::temp_dir()
-            .join("greed-compute")
-            .join(format!("_template_{}", template.name()));
-        let _ = std::fs::create_dir_all(&workspace);
-
         for _ in 0..needed {
-            match PythonRuntime::spawn(&workspace, &self.worker_path, &self.python_path).await {
+            match PythonRuntime::spawn(&new_workspace(), &self.worker_path, &self.python_path).await {
                 Ok(mut runtime) => {
                     if let Some(code) = template.install_code() {
                         let res = runtime.execute(&code).await;
@@ -214,13 +218,7 @@ impl SessionManager {
         tracing::info!(needed, target = WARM_POOL_SIZE, "Filling warm pool");
 
         for i in 0..needed {
-            // Warm workers use a shared temp workspace — will be reassigned on session create
-            let warm_workspace = std::env::temp_dir()
-                .join("greed-compute")
-                .join("_warm_pool");
-            let _ = std::fs::create_dir_all(&warm_workspace);
-
-            match PythonRuntime::spawn(&warm_workspace, &self.worker_path, &self.python_path).await
+            match PythonRuntime::spawn(&new_workspace(), &self.worker_path, &self.python_path).await
             {
                 Ok(runtime) => {
                     pool.push(runtime);
@@ -262,21 +260,20 @@ impl SessionManager {
     }
 
     async fn create_session_inner(&self, ttl_secs: Option<i64>, api_key: Option<String>, template: Option<SessionTemplate>) -> Result<SessionInfo, String> {
+        if self.sessions.len() >= max_sessions() {
+            return Err(CAPACITY_ERR.into());
+        }
         let session_id = Uuid::new_v4().to_string();
-        let ttl = ttl_secs.unwrap_or(DEFAULT_TTL_SECS);
+        let ttl = ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(10, MAX_TTL_SECS);
         let now = Utc::now();
         let expires_at = now + chrono::Duration::seconds(ttl);
 
-        let workspace = std::env::temp_dir()
-            .join("greed-compute")
-            .join(&session_id);
-        std::fs::create_dir_all(&workspace)
-            .map_err(|e| format!("Failed to create workspace directory: {}", e))?;
-
         let runtime = match &template {
-            Some(t) if *t != SessionTemplate::Blank => self.acquire_template_runtime(t, &workspace).await?,
-            _ => self.acquire_runtime(&workspace).await?,
+            Some(t) if *t != SessionTemplate::Blank => self.acquire_template_runtime(t, &new_workspace()).await?,
+            _ => self.acquire_runtime(&new_workspace()).await?,
         };
+        // The session uses the worker's own workspace: that is the dir mounted in its jail
+        let workspace = runtime.workspace().clone();
 
         let info = SessionInfo {
             session_id: session_id.clone(),
@@ -302,6 +299,26 @@ impl SessionManager {
 
     pub fn get_session(&self, session_id: &str) -> Option<Arc<Session>> {
         self.sessions.get(session_id).map(|s| s.value().clone())
+    }
+
+    /// The session, only if `api_key` owns it. Other keys get the same answer as a
+    /// missing session.
+    pub fn get_owned(&self, session_id: &str, api_key: &str) -> Option<Arc<Session>> {
+        self.get_session(session_id)
+            .filter(|s| s.api_key.as_deref() == Some(api_key))
+    }
+
+    pub fn count_for_key(&self, api_key: &str) -> usize {
+        self.sessions.iter().filter(|s| s.api_key.as_deref() == Some(api_key)).count()
+    }
+
+    /// Kill switch for one key: end all its sessions now.
+    pub fn terminate_for_key(&self, api_key: &str) -> usize {
+        let ids: Vec<String> = self.sessions.iter()
+            .filter(|s| s.api_key.as_deref() == Some(api_key))
+            .map(|s| s.key().clone())
+            .collect();
+        ids.iter().filter(|id| self.terminate_session(id)).count()
     }
 
     pub fn terminate_session(&self, session_id: &str) -> bool {

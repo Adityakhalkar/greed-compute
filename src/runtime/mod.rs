@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
@@ -34,6 +34,22 @@ pub struct PythonRuntime {
     child: Child,
     stdin: tokio::process::ChildStdin,
     reader: BufReader<tokio::process::ChildStdout>,
+    /// Host path of this worker's workspace (mounted at JAIL_WORKSPACE when jailed)
+    workspace: PathBuf,
+    /// Host dir that `install_packages` fills; read-only on the worker's PYTHONPATH
+    pkgs: PathBuf,
+    /// Workspace path as the worker sees it
+    inside_workspace: String,
+    /// Host uid the jailed worker runs as (None when unsandboxed)
+    uid: Option<u32>,
+    /// Interpreter, reused to run pip on the host
+    python: String,
+}
+
+impl Drop for PythonRuntime {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.pkgs);
+    }
 }
 
 fn nsjail_available() -> bool {
@@ -66,86 +82,174 @@ fn decide_sandbox(nsjail: bool, allow_unsandboxed: bool) -> Result<SandboxMode, 
     }
 }
 
-/// Startup check: decide the sandbox mode and, when jailed, prove nsjail can actually
-/// create its namespaces on this host (it fails on hosts that forbid them).
-pub fn sandbox_self_test() -> Result<SandboxMode, String> {
+const JAIL_WORKSPACE: &str = "/workspace";
+const CHECKPOINT_FILE: &str = ".greed-checkpoint.dill";
+const RESTORE_FILE: &str = ".greed-restore.dill";
+const JAIL_PKGS: &str = "/pkgs";
+
+/// System paths the worker may read. Nothing else on the host is visible in the jail:
+/// not the app dir, the database, checkpoints, or other sessions' workspaces.
+const JAIL_RO_PATHS: &[&str] = &[
+    "/usr", "/lib", "/lib64", "/bin",
+    "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d",
+    "/etc/alternatives", "/etc/fonts", "/etc/localtime",
+];
+
+static NEXT_JAIL_UID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Each jailed worker runs as its own host uid, so workers can't touch each other's
+/// files or share process limits.
+fn next_jail_uid() -> u32 {
+    200_000 + NEXT_JAIL_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 50_000
+}
+
+/// CPU-seconds a worker may use over its whole life (background threads included).
+fn session_cpu_seconds() -> String {
+    std::env::var("GREED_SESSION_CPU_SECONDS").unwrap_or_else(|_| "600".into())
+}
+
+const WORKER_ENV: &[(&str, &str)] = &[
+    ("GREED_PRELOAD", "1"),
+    ("GREED_MAX_MEMORY_MB", "512"),
+    ("GREED_MAX_CPU_SECONDS", "30"),
+    ("PYTHONDONTWRITEBYTECODE", "1"),
+    ("MPLBACKEND", "Agg"),
+    ("OPENBLAS_NUM_THREADS", "1"),
+    ("OMP_NUM_THREADS", "1"),
+];
+
+fn jail_command(workspace: &Path, pkgs: &Path, uid: u32, python_path: &str, args: &[&str]) -> std::process::Command {
+    let mut cmd = std::process::Command::new("nsjail");
+    cmd.args(["--mode", "o", "--log", "/dev/null", "--quiet"])
+        .args(["--user", &format!("1000:{uid}:1"), "--group", &format!("1000:{uid}:1")])
+        .arg("--disable_proc")
+        .args(["--cwd", JAIL_WORKSPACE])
+        .args(["--max_cpus", "1"])
+        .args(["--rlimit_as", "1024"])       // 1 GB virtual memory
+        .args(["--rlimit_nofile", "128"])
+        .args(["--rlimit_nproc", "64"])      // per uid, and every worker has its own uid
+        .args(["--rlimit_fsize", "256"])     // MB per file
+        .args(["--rlimit_cpu", &session_cpu_seconds()])
+        .args(["--time_limit", "0"]);
+    for p in JAIL_RO_PATHS.iter().filter(|p| Path::new(p).exists()) {
+        cmd.args(["-R", p]);
+    }
+    // The interpreter's venv, if any (python_path = <venv>/bin/python3)
+    if let Some(venv) = Path::new(python_path).parent().and_then(|b| b.parent()) {
+        if venv.join("pyvenv.cfg").exists() {
+            cmd.args(["-R", &venv.to_string_lossy()]);
+        }
+    }
+    cmd.args(["-R", &format!("{}:{}", pkgs.display(), JAIL_PKGS)])
+        .args(["-B", &format!("{}:{}", workspace.display(), JAIL_WORKSPACE)])
+        .args(["-B", "/dev/null", "-R", "/dev/urandom", "-R", "/dev/zero"])
+        .args(["-T", "/tmp"]);
+    for (k, v) in WORKER_ENV {
+        cmd.args(["--env", &format!("{k}={v}")]);
+    }
+    cmd.args(["--env", &format!("GREED_WORKSPACE={JAIL_WORKSPACE}")])
+        .args(["--env", &format!("HOME={JAIL_WORKSPACE}")])
+        .args(["--env", &format!("PYTHONPATH={JAIL_PKGS}")])
+        .arg("--")
+        .arg(python_path)
+        .args(args);
+    cmd
+}
+
+/// Startup check: decide the sandbox mode and, when jailed, prove the jail actually
+/// works on this host and hides what it must hide.
+pub fn sandbox_self_test(python_path: &str) -> Result<SandboxMode, String> {
     let mode = decide_sandbox(nsjail_available(), unsandboxed_allowed())?;
     if mode == SandboxMode::Jailed {
-        let status = std::process::Command::new("nsjail")
-            .args(["--mode", "o", "--log", "/dev/null", "--chroot", "/", "--disable_proc"])
-            .args(["--", "/bin/true"])
-            .status()
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (ws, pkgs) = (dir.path().join("ws"), dir.path().join("pkgs"));
+        let uid = next_jail_uid();
+        for d in [&ws, &pkgs] {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            std::os::unix::fs::chown(d, Some(uid), Some(uid)).map_err(|e| e.to_string())?;
+        }
+        let app_dir = std::env::current_dir().map_err(|e| e.to_string())?;
+        let probe = format!(
+            "import os; open('/workspace/ok','w').write('1'); assert not os.path.exists({:?}); print('jail-ok')",
+            app_dir.to_string_lossy()
+        );
+        let out = jail_command(&ws, &pkgs, uid, python_path, &["-c", &probe])
+            .output()
             .map_err(|e| format!("nsjail self-test could not run: {}", e))?;
-        if !status.success() {
-            return Err(format!("nsjail self-test failed ({}): namespaces unavailable on this host?", status));
+        if !String::from_utf8_lossy(&out.stdout).contains("jail-ok") {
+            return Err(format!(
+                "nsjail self-test failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
         }
     }
     Ok(mode)
 }
 
 fn spawn_direct(
-    workspace: &PathBuf,
+    workspace: &Path,
+    pkgs: &Path,
     worker_path: &str,
     python_path: &str,
-) -> Result<tokio::process::Child, String> {
+) -> Result<Child, String> {
     Command::new(python_path)
         .arg(worker_path)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .env("GREED_WORKSPACE", workspace.to_string_lossy().as_ref())
-        .env("GREED_MAX_MEMORY_MB", "512")
-        .env("GREED_MAX_CPU_SECONDS", "30")
-        .env("GREED_PRELOAD", "1")
+        .envs(WORKER_ENV.iter().copied())
+        .env("GREED_WORKSPACE", workspace)
+        .env("PYTHONPATH", pkgs)
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("Failed to spawn Python worker: {}", e))
 }
 
-fn spawn_jailed(
-    workspace: &PathBuf,
-    worker_path: &str,
-    python_path: &str,
-) -> Result<tokio::process::Child, String> {
-    let workspace_str = workspace.to_string_lossy().to_string();
+/// Files the server reads or writes in a workspace are direct children only, and never
+/// through a symlink: the worker owns the workspace and could plant one pointing at
+/// host files.
+pub fn workspace_file_name(name: &str) -> Option<&str> {
+    let ok = !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0');
+    ok.then_some(name)
+}
 
-    // nsjail 3.4: network isolation is ON by default (CLONE_NEWNET).
-    // No chroot needed — Python-level import hooks handle filesystem access.
-    // We get: isolated network namespace, hidden /proc, kernel resource limits.
-    let mut cmd = Command::new("nsjail");
-    cmd
-        .args(["--mode", "o"])
-        .args(["--log", "/dev/null"])
-        // Use host root FS as jail root (writable for .pyc cache files)
-        .args(["--chroot", "/"])
-        .arg("--rw")
-        // Hide /proc — workers can't enumerate PIDs or read system info
-        .arg("--disable_proc")
-        // Resource limits
-        .args(["--max_cpus", "1"])
-        .args(["--rlimit_as", "1024"])       // 1 GB virtual memory
-        .args(["--rlimit_nofile", "128"])
-        .args(["--rlimit_nproc", "64"])
-        .args(["--rlimit_fsize", "inf"])     // allow writing .pyc cache files
-        .args(["--rlimit_cpu", "inf"])       // session TTL manages lifetime
-        .args(["--time_limit", "0"])
-        // Pass required env vars explicitly (nsjail clears parent env)
-        .args(["--env", "GREED_PRELOAD=1"])
-        .args(["--env", "GREED_MAX_MEMORY_MB=512"])
-        .args(["--env", "GREED_MAX_CPU_SECONDS=30"])
-        .args(["--env", &format!("GREED_WORKSPACE={}", workspace_str)])
-        .args(["--env", "PYTHONDONTWRITEBYTECODE=1"])
-        .args(["--env", &format!("HOME={}", workspace_str)])
-        .arg("--")
-        .arg(python_path)
-        .arg(worker_path)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
+fn open_nofollow(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut o = std::fs::OpenOptions::new();
+    if write {
+        // create_new (O_EXCL) never follows a symlink; remove any old entry first
+        let _ = std::fs::remove_file(path);
+        o.write(true).create_new(true);
+    } else {
+        o.read(true);
+    }
+    o.custom_flags(libc::O_NOFOLLOW).open(path)
+}
 
-    tracing::info!("Spawning worker under nsjail");
-    cmd.spawn().map_err(|e| format!("Failed to spawn jailed Python worker: {}", e))
+pub fn read_workspace_file(workspace: &Path, name: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let name = workspace_file_name(name).ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut f = open_nofollow(&workspace.join(name), false)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+pub fn write_workspace_file(workspace: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = workspace_file_name(name).ok_or(std::io::ErrorKind::InvalidInput)?;
+    open_nofollow(&workspace.join(name), true)?.write_all(data)
+}
+
+/// pip arguments must be package specs, never options (`-r /etc/...`, `--index-url`).
+pub fn valid_package_spec(p: &str) -> bool {
+    p.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && p.len() <= 100
+        && p.chars().all(|c| c.is_ascii_alphanumeric() || "._-[],=<>!~".contains(c))
 }
 
 impl PythonRuntime {
@@ -154,9 +258,34 @@ impl PythonRuntime {
         worker_path: &str,
         python_path: &str,
     ) -> Result<Self, String> {
-        let mut child = match decide_sandbox(nsjail_available(), unsandboxed_allowed())? {
-            SandboxMode::Jailed => spawn_jailed(workspace, worker_path, python_path)?,
-            SandboxMode::Unsandboxed => spawn_direct(workspace, worker_path, python_path)?,
+        let pkgs = std::env::temp_dir()
+            .join("greed-compute")
+            .join("pkgs")
+            .join(uuid::Uuid::new_v4().to_string());
+        for d in [workspace, &pkgs] {
+            std::fs::create_dir_all(d).map_err(|e| format!("Failed to create {}: {}", d.display(), e))?;
+        }
+        let (mut child, inside_workspace, uid) = match decide_sandbox(nsjail_available(), unsandboxed_allowed())? {
+            SandboxMode::Jailed => {
+                let uid = next_jail_uid();
+                for d in [workspace, &pkgs] {
+                    std::os::unix::fs::chown(d, Some(uid), Some(uid))
+                        .map_err(|e| format!("Failed to chown {}: {}", d.display(), e))?;
+                }
+                let child = Command::from(jail_command(workspace, &pkgs, uid, python_path, &[worker_path]))
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|e| format!("Failed to spawn jailed Python worker: {}", e))?;
+                (child, JAIL_WORKSPACE.to_string(), Some(uid))
+            }
+            SandboxMode::Unsandboxed => (
+                spawn_direct(workspace, &pkgs, worker_path, python_path)?,
+                workspace.to_string_lossy().to_string(),
+                None,
+            ),
         };
 
         let stdin = child.stdin.take().ok_or("Failed to capture worker stdin")?;
@@ -190,7 +319,20 @@ impl PythonRuntime {
             child,
             stdin,
             reader,
+            workspace: workspace.clone(),
+            pkgs,
+            inside_workspace,
+            uid,
+            python: python_path.to_string(),
         })
+    }
+
+    pub fn workspace(&self) -> &PathBuf {
+        &self.workspace
+    }
+
+    fn inside(&self, name: &str) -> String {
+        format!("{}/{}", self.inside_workspace.trim_end_matches('/'), name)
     }
 
     pub async fn execute(&mut self, code: &str) -> ExecutionResult {
@@ -304,15 +446,15 @@ impl PythonRuntime {
                 html: None,
                 summary: None,
             },
-            Err(_) => ExecutionResult {
+            Err(_) => { let _ = self.child.start_kill(); ExecutionResult {
                 stdout: String::new(),
                 result: None,
-                error: Some("Execution timed out (35s)".to_string()),
+                error: Some("Execution timed out (35s); the session's worker was stopped".to_string()),
                 duration_ms: 35_000,
                 plots: vec![],
                 html: None,
                 summary: None,
-            },
+            }},
         }
     }
 
@@ -392,10 +534,11 @@ impl PythonRuntime {
                     }
                 }
                 _ => {
+                    let _ = self.child.start_kill();
                     return ExecutionResult {
                         stdout: String::new(),
                         result: None,
-                        error: Some("Execution timed out (35s)".into()),
+                        error: Some("Execution timed out (35s); the session's worker was stopped".into()),
                         duration_ms: 35_000,
                         plots: vec![],
                         html: None,
@@ -406,42 +549,48 @@ impl PythonRuntime {
         }
     }
 
+    /// pip runs outside the jail (the jail has no network), as the worker's uid, wheels
+    /// only (no build scripts run), into the worker's read-only package dir.
     pub async fn install_packages(&mut self, packages: &[String]) -> (String, Option<String>, u64) {
-        #[derive(serde::Serialize)]
-        struct InstallCmd<'a> {
-            #[serde(rename = "type")]
-            cmd_type: &'static str,
-            packages: &'a [String],
+        let start = std::time::Instant::now();
+        if packages.is_empty() {
+            return (String::new(), Some("No packages specified".into()), 0);
         }
-
-        let mut cmd_json = serde_json::to_string(&InstallCmd {
-            cmd_type: "install",
-            packages,
-        })
-        .unwrap_or_else(|_| r#"{"type":"install","packages":[]}"#.to_string());
-        cmd_json.push('\n');
-
-        if self.stdin.write_all(cmd_json.as_bytes()).await.is_err()
-            || self.stdin.flush().await.is_err()
-        {
-            return (String::new(), Some("Failed to send install command".into()), 0);
+        if let Some(bad) = packages.iter().find(|p| !valid_package_spec(p)) {
+            return (String::new(), Some(format!("Invalid package name: '{}'", bad)), 0);
         }
-
-        let mut line = String::new();
-        // pip installs can be slow — allow up to 130s
-        match timeout(Duration::from_secs(130), self.reader.read_line(&mut line)).await {
-            Ok(Ok(_)) => {
-                if let Ok(msg) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                    let stdout = msg.get("stdout").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let error = msg.get("error").and_then(|v| if v.is_null() { None } else { v.as_str().map(|s| s.to_string()) });
-                    let duration_ms = msg.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                    (stdout, error, duration_ms)
-                } else {
-                    (String::new(), Some("Invalid response from worker".into()), 0)
-                }
+        let mut cmd = Command::new(&self.python);
+        cmd.args(["-m", "pip", "install", "--quiet", "--only-binary=:all:", "--no-cache-dir"])
+            .args(["--disable-pip-version-check", "--no-warn-script-location", "--target"])
+            .arg(&self.pkgs)
+            .arg("--")
+            .args(packages)
+            .env("HOME", &self.pkgs)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if let Some(uid) = self.uid {
+            cmd.uid(uid).gid(uid);
+        }
+        let (stdout, error) = match timeout(Duration::from_secs(120), cmd.output()).await {
+            Ok(Ok(out)) => {
+                let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                let err = (!out.status.success()).then(|| {
+                    format!("pip failed ({}). Only packages with prebuilt wheels can be installed.", out.status)
+                });
+                (text, err)
             }
-            _ => (String::new(), Some("Install timed out or worker died".into()), 0),
+            Ok(Err(e)) => (String::new(), Some(format!("Could not run pip: {}", e))),
+            Err(_) => (String::new(), Some("pip install timed out after 120s".into())),
+        };
+        if error.is_none() {
+            // Tell the worker to pick up the new modules
+            let msg = "{\"type\":\"install\",\"packages\":[]}\n";
+            if self.stdin.write_all(msg.as_bytes()).await.is_ok() && self.stdin.flush().await.is_ok() {
+                let mut line = String::new();
+                let _ = timeout(Duration::from_secs(5), self.reader.read_line(&mut line)).await;
+            }
         }
+        (stdout, error, start.elapsed().as_millis() as u64)
     }
 
     pub async fn clear_state(&mut self) {
@@ -461,78 +610,63 @@ impl PythonRuntime {
         }
     }
 
-    /// Serialize session globals to disk. Returns (size_bytes, error).
-    pub async fn create_checkpoint(&mut self, path: &str) -> (u64, Option<String>) {
-        let cmd = WorkerCommand {
-            cmd_type: "checkpoint".to_string(),
-            code: None,
-            stream: None,
-            path: Some(path.to_string()),
-        };
-
-        let mut cmd_json = serde_json::to_string(&cmd)
-            .unwrap_or_else(|_| r#"{"type":"checkpoint","path":""}"#.to_string());
-        cmd_json.push('\n');
-
-        if self.stdin.write_all(cmd_json.as_bytes()).await.is_err()
-            || self.stdin.flush().await.is_err()
-        {
-            return (0, Some("Failed to send checkpoint command".into()));
+    /// Save session globals to `dest` (a host path). The worker writes into its own
+    /// workspace; the server copies the file out without following symlinks.
+    pub async fn create_checkpoint(&mut self, dest: &str) -> (u64, Option<String>) {
+        let (_, error) = self.worker_file_cmd("checkpoint", CHECKPOINT_FILE, 30).await;
+        if let Some(e) = error {
+            return (0, Some(e));
         }
-
-        let mut line = String::new();
-        match timeout(Duration::from_secs(30), self.reader.read_line(&mut line)).await {
-            Ok(Ok(_)) => {
-                if let Ok(msg) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                    let size = msg.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let error = msg.get("error").and_then(|v| {
-                        if v.is_null() { None } else { v.as_str().map(|s| s.to_string()) }
-                    });
-                    (size, error)
-                } else {
-                    (0, Some("Invalid response from worker".into()))
-                }
-            }
-            _ => (0, Some("Checkpoint timed out or worker died".into())),
+        let copied = read_workspace_file(&self.workspace, CHECKPOINT_FILE)
+            .and_then(|data| std::fs::write(dest, &data).map(|_| data.len() as u64));
+        let _ = std::fs::remove_file(self.workspace.join(CHECKPOINT_FILE));
+        match copied {
+            Ok(size) => (size, None),
+            Err(e) => (0, Some(format!("Could not save checkpoint: {}", e))),
         }
     }
 
-    /// Deserialize session globals from disk and merge into worker state. Returns (vars, error).
-    pub async fn restore_checkpoint(&mut self, path: &str) -> (Vec<String>, Option<String>) {
+    /// Load a checkpoint from `src` (a host path) and merge it into the worker's globals.
+    pub async fn restore_checkpoint(&mut self, src: &str) -> (Vec<String>, Option<String>) {
+        let staged = std::fs::read(src)
+            .and_then(|data| write_workspace_file(&self.workspace, RESTORE_FILE, &data));
+        if let Err(e) = staged {
+            return (vec![], Some(format!("Could not read checkpoint: {}", e)));
+        }
+        let (msg, error) = self.worker_file_cmd("restore", RESTORE_FILE, 30).await;
+        let _ = std::fs::remove_file(self.workspace.join(RESTORE_FILE));
+        let vars = msg
+            .as_ref()
+            .and_then(|m| m.get("vars"))
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        (vars, error)
+    }
+
+    /// Send a checkpoint/restore command for a file in the workspace; returns (reply, error).
+    async fn worker_file_cmd(&mut self, cmd_type: &str, file: &str, secs: u64) -> (Option<serde_json::Value>, Option<String>) {
         let cmd = WorkerCommand {
-            cmd_type: "restore".to_string(),
+            cmd_type: cmd_type.to_string(),
             code: None,
             stream: None,
-            path: Some(path.to_string()),
+            path: Some(self.inside(file)),
         };
-
-        let mut cmd_json = serde_json::to_string(&cmd)
-            .unwrap_or_else(|_| r#"{"type":"restore","path":""}"#.to_string());
+        let mut cmd_json = serde_json::to_string(&cmd).unwrap_or_default();
         cmd_json.push('\n');
-
-        if self.stdin.write_all(cmd_json.as_bytes()).await.is_err()
-            || self.stdin.flush().await.is_err()
-        {
-            return (vec![], Some("Failed to send restore command".into()));
+        if self.stdin.write_all(cmd_json.as_bytes()).await.is_err() || self.stdin.flush().await.is_err() {
+            return (None, Some(format!("Failed to send {} command", cmd_type)));
         }
-
         let mut line = String::new();
-        match timeout(Duration::from_secs(30), self.reader.read_line(&mut line)).await {
-            Ok(Ok(_)) => {
-                if let Ok(msg) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                    let vars = msg.get("vars")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-                        .unwrap_or_default();
-                    let error = msg.get("error").and_then(|v| {
-                        if v.is_null() { None } else { v.as_str().map(|s| s.to_string()) }
-                    });
-                    (vars, error)
-                } else {
-                    (vec![], Some("Invalid response from worker".into()))
+        match timeout(Duration::from_secs(secs), self.reader.read_line(&mut line)).await {
+            Ok(Ok(n)) if n > 0 => match serde_json::from_str::<serde_json::Value>(line.trim()) {
+                Ok(msg) => {
+                    let error = msg.get("error").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    (Some(msg), error)
                 }
-            }
-            _ => (vec![], Some("Restore timed out or worker died".into())),
+                Err(_) => (None, Some("Invalid response from worker".into())),
+            },
+            _ => (None, Some(format!("{} timed out or worker died", cmd_type))),
         }
     }
 
@@ -555,5 +689,33 @@ mod tests {
         assert_eq!(decide_sandbox(true, true), Ok(SandboxMode::Jailed));
         assert_eq!(decide_sandbox(false, true), Ok(SandboxMode::Unsandboxed));
         assert!(decide_sandbox(false, false).is_err());
+    }
+
+    #[test]
+    fn pip_gets_package_specs_only() {
+        for ok in ["numpy", "pandas==2.2.0", "requests[socks]>=2", "scikit-learn"] {
+            assert!(valid_package_spec(ok), "{ok}");
+        }
+        for bad in ["-r/etc/passwd", "--index-url=http://x", "", "a b", "pkg;rm", "../x", "git+https://x"] {
+            assert!(!valid_package_spec(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn workspace_files_never_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let secret = dir.path().join("secret.db");
+        std::fs::write(&secret, b"keys").unwrap();
+        std::os::unix::fs::symlink(&secret, ws.join("link")).unwrap();
+
+        assert!(read_workspace_file(&ws, "link").is_err());
+        write_workspace_file(&ws, "link", b"x").unwrap(); // replaces the link itself
+        assert_eq!(std::fs::read(&secret).unwrap(), b"keys");
+        assert_eq!(read_workspace_file(&ws, "link").unwrap(), b"x");
+        for bad in ["../secret.db", "a/b", "..", ".", ""] {
+            assert!(read_workspace_file(&ws, bad).is_err(), "{bad}");
+        }
     }
 }

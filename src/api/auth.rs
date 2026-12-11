@@ -124,21 +124,9 @@ pub async fn auth_middleware(
     let is_execute = path.ends_with("/execute") || path.ends_with("/execute/async") || path.ends_with("/execute/stream");
     let is_swarm   = path == "/v1/swarm";
 
-    if is_execute && !limits.is_unlimited(limits.executions_per_day) {
-        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-        let usage = state.db.get_daily_usage(&key, &today);
-        if usage.exec_count >= limits.executions_per_day as i64 {
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "error": "Daily execution quota exceeded",
-                    "plan": key_info.tier,
-                    "limit": limits.executions_per_day,
-                    "used": usage.exec_count,
-                    "resets": "midnight UTC",
-                    "upgrade": upgrade_url()
-                })),
-            ).into_response());
+    if is_execute {
+        if let Some(body) = exec_quota_error(&state, &key) {
+            return Err((StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response());
         }
     }
 
@@ -161,4 +149,35 @@ pub async fn auth_middleware(
     }
 
     Ok(next.run(request).await)
+}
+
+/// Error body when `key` already has its plan's maximum of live sessions.
+pub fn session_limit_error(state: &AppState, key: &str) -> Option<serde_json::Value> {
+    let tier = state.db.validate_api_key(key)?.tier;
+    let limit = PlanLimits::for_tier(&tier).concurrent_sessions as usize;
+    (state.sessions.count_for_key(key) >= limit).then(|| json!({
+        "error": "Concurrent session limit reached; terminate a session first",
+        "plan": tier,
+        "limit": limit,
+        "upgrade": upgrade_url()
+    }))
+}
+
+/// Error body when `key` has used its plan's executions for today.
+pub fn exec_quota_error(state: &AppState, key: &str) -> Option<serde_json::Value> {
+    let tier = state.db.validate_api_key(key)?.tier;
+    let limits = PlanLimits::for_tier(&tier);
+    if limits.is_unlimited(limits.executions_per_day) {
+        return None;
+    }
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let used = state.db.get_daily_usage(key, &today).exec_count;
+    (used >= limits.executions_per_day as i64).then(|| json!({
+        "error": "Daily execution quota exceeded",
+        "plan": tier,
+        "limit": limits.executions_per_day,
+        "used": used,
+        "resets": "midnight UTC",
+        "upgrade": upgrade_url()
+    }))
 }
