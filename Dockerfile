@@ -8,10 +8,18 @@ COPY src src
 COPY docs/cuntext docs/cuntext
 RUN cargo build --release
 
+# Debian has no nsjail package; build the pinned release.
+FROM debian:bookworm AS nsjail
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git ca-certificates autoconf bison flex gcc g++ libprotobuf-dev libnl-route-3-dev \
+    libtool make pkg-config protobuf-compiler
+RUN git clone --depth 1 -b 3.4 https://github.com/google/nsjail /nsjail && make -C /nsjail -j"$(nproc)"
+
 FROM python:3.12-slim-bookworm
 RUN apt-get update \
- && apt-get install -y --no-install-recommends nsjail ca-certificates fonts-dejavu-core \
+ && apt-get install -y --no-install-recommends libprotobuf32 libnl-route-3-200 ca-certificates fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/*
+COPY --from=nsjail /nsjail/nsjail /usr/local/bin/nsjail
 # Packages every session can import. Workers can't pip from inside the jail (no
 # network); install_packages fetches wheels on the host side instead.
 RUN pip install --no-cache-dir numpy pandas matplotlib scikit-learn scipy dill \
