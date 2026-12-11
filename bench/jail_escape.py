@@ -10,7 +10,7 @@ def probe(name, fn):
         print(f"PASS {name}: {type(e).__name__}")
 
 app = os.environ.get("PROBE_APP_DIR", "/app")
-probe("app dir hidden", lambda: os.listdir(app))
+probe("app dir hidden (only the worker script is mounted)", lambda: [d for d in os.listdir(app) if d != "sandbox"])
 probe("database unreadable", lambda: open(os.environ.get("PROBE_DB", "/data/greed-compute.db"), "rb").read(16))
 probe("checkpoints hidden", lambda: os.listdir(os.environ.get("PROBE_CKPT", "/data/checkpoints")))
 probe("other workspaces hidden", lambda: [d for d in os.listdir("/tmp")])

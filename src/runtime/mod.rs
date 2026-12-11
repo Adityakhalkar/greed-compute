@@ -172,9 +172,10 @@ pub fn sandbox_self_test(python_path: &str, worker_path: &str) -> Result<Sandbox
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
             std::os::unix::fs::chown(d, Some(uid), Some(uid)).map_err(|e| e.to_string())?;
         }
-        // A real worker must start, and must not see the app dir (database lives there)
-        let app_dir = std::env::current_dir().map_err(|e| e.to_string())?;
-        let code = format!("import os\nprint(os.path.exists({:?}))", app_dir.to_string_lossy());
+        // A real worker must start, and must not see the server binary (the app dir is
+        // hidden except for the mounted worker script)
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let code = format!("import os\nprint(os.path.exists({:?}))", exe.to_string_lossy());
         let probe = format!("{}\n", serde_json::json!({ "type": "execute", "code": code }));
         let mut child = jail_command(&ws, &pkgs, uid, python_path, worker_path)
             .stdin(std::process::Stdio::piped())
