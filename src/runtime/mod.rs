@@ -110,7 +110,7 @@ fn session_cpu_seconds() -> String {
 
 const WORKER_ENV: &[(&str, &str)] = &[
     ("GREED_PRELOAD", "1"),
-    ("GREED_MAX_MEMORY_MB", "512"),
+    ("GREED_MAX_MEMORY_MB", "2048"),
     ("GREED_MAX_CPU_SECONDS", "30"),
     ("PYTHONDONTWRITEBYTECODE", "1"),
     ("MPLBACKEND", "Agg"),
@@ -126,7 +126,9 @@ fn jail_command(workspace: &Path, pkgs: &Path, uid: u32, python_path: &str, work
         .arg("--disable_proc")
         .args(["--cwd", JAIL_WORKSPACE])
         .args(["--max_cpus", "1"])
-        .args(["--rlimit_as", "1024"])       // 1 GB virtual memory
+        // Address space, not RAM: numpy+pandas+sklearn+matplotlib reserve >1 GB on arm64.
+        // ponytail: real per-session RAM caps need cgroups (nsjail --cgroup_mem_max).
+        .args(["--rlimit_as", "2048"])
         .args(["--rlimit_nofile", "128"])
         .args(["--rlimit_nproc", "64"])      // per uid, and every worker has its own uid
         .args(["--rlimit_fsize", "256"])     // MB per file
