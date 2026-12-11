@@ -118,7 +118,8 @@ const WORKER_ENV: &[(&str, &str)] = &[
     ("OMP_NUM_THREADS", "1"),
 ];
 
-fn jail_command(workspace: &Path, pkgs: &Path, uid: u32, python_path: &str, args: &[&str]) -> std::process::Command {
+/// `python_path worker_path` inside a fresh jail.
+fn jail_command(workspace: &Path, pkgs: &Path, uid: u32, python_path: &str, worker_path: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new("nsjail");
     cmd.args(["--mode", "o", "--log", "/dev/null", "--quiet"])
         .args(["--user", &format!("1000:{uid}:1"), "--group", &format!("1000:{uid}:1")])
@@ -140,6 +141,9 @@ fn jail_command(workspace: &Path, pkgs: &Path, uid: u32, python_path: &str, args
             cmd.args(["-R", &venv.to_string_lossy()]);
         }
     }
+    if let Some(dir) = Path::new(worker_path).parent() {
+        cmd.args(["-R", &dir.to_string_lossy()]);
+    }
     cmd.args(["-R", &format!("{}:{}", pkgs.display(), JAIL_PKGS)])
         .args(["-B", &format!("{}:{}", workspace.display(), JAIL_WORKSPACE)])
         .args(["-B", "/dev/null", "-R", "/dev/urandom", "-R", "/dev/zero"])
@@ -152,13 +156,13 @@ fn jail_command(workspace: &Path, pkgs: &Path, uid: u32, python_path: &str, args
         .args(["--env", &format!("PYTHONPATH={JAIL_PKGS}")])
         .arg("--")
         .arg(python_path)
-        .args(args);
+        .arg(worker_path);
     cmd
 }
 
 /// Startup check: decide the sandbox mode and, when jailed, prove the jail actually
 /// works on this host and hides what it must hide.
-pub fn sandbox_self_test(python_path: &str) -> Result<SandboxMode, String> {
+pub fn sandbox_self_test(python_path: &str, worker_path: &str) -> Result<SandboxMode, String> {
     let mode = decide_sandbox(nsjail_available(), unsandboxed_allowed())?;
     if mode == SandboxMode::Jailed {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -168,18 +172,29 @@ pub fn sandbox_self_test(python_path: &str) -> Result<SandboxMode, String> {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
             std::os::unix::fs::chown(d, Some(uid), Some(uid)).map_err(|e| e.to_string())?;
         }
+        // A real worker must start, and must not see the app dir (database lives there)
         let app_dir = std::env::current_dir().map_err(|e| e.to_string())?;
         let probe = format!(
-            "import os; open('/workspace/ok','w').write('1'); assert not os.path.exists({:?}); print('jail-ok')",
+            "{{\"type\":\"execute\",\"code\":\"import os\\nprint(os.path.exists({:?}))\"}}\n",
             app_dir.to_string_lossy()
         );
-        let out = jail_command(&ws, &pkgs, uid, python_path, &["-c", &probe])
-            .output()
+        let mut child = jail_command(&ws, &pkgs, uid, python_path, worker_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .map_err(|e| format!("nsjail self-test could not run: {}", e))?;
-        if !String::from_utf8_lossy(&out.stdout).contains("jail-ok") {
+        {
+            use std::io::Write;
+            let _ = child.stdin.take().map(|mut i| i.write_all(probe.as_bytes()));
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !stdout.contains("\"ready\"") || !stdout.contains("False") {
             return Err(format!(
-                "nsjail self-test failed ({}): {}",
+                "nsjail self-test failed ({}): stdout={} stderr={}",
                 out.status,
+                stdout.trim(),
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
@@ -272,7 +287,7 @@ impl PythonRuntime {
                     std::os::unix::fs::chown(d, Some(uid), Some(uid))
                         .map_err(|e| format!("Failed to chown {}: {}", d.display(), e))?;
                 }
-                let child = Command::from(jail_command(workspace, &pkgs, uid, python_path, &[worker_path]))
+                let child = Command::from(jail_command(workspace, &pkgs, uid, python_path, worker_path))
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::null())

@@ -102,7 +102,7 @@ async fn main() {
         "python3".to_string()
     };
 
-    match runtime::sandbox_self_test(&python_path) {
+    match runtime::sandbox_self_test(&python_path, &worker_path) {
         Ok(runtime::SandboxMode::Jailed) => tracing::info!("Sandbox: nsjail self-test passed"),
         Ok(runtime::SandboxMode::Unsandboxed) => {
             tracing::warn!("Sandbox: RUNNING UNSANDBOXED (GREED_ALLOW_UNSANDBOXED=1). Never use this in production.")
