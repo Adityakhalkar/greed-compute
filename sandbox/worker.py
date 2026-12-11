@@ -246,8 +246,12 @@ def handle_checkpoint(path, session_globals):
     if _preloaded_dill is None:
         emit({"type": "checkpoint_result", "size_bytes": 0, "error": "dill not installed in venv"})
         return
-    # Save everything except __builtins__ — it's always re-injected on restore
-    to_save = {k: v for k, v in session_globals.items() if k != "__builtins__"}
+    # Save everything except __builtins__ (re-injected on restore). Modules are saved by
+    # name and re-imported on restore, so a package missing in the new session (e.g. one
+    # pip-installed only in the old one) skips that name instead of failing the restore.
+    modules = {k: v.__name__ for k, v in session_globals.items() if isinstance(v, type(os))}
+    to_save = {k: v for k, v in session_globals.items() if k != "__builtins__" and k not in modules}
+    to_save["__greed_modules__"] = modules
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as f:
@@ -266,10 +270,18 @@ def handle_restore(path, session_globals):
     try:
         with open(path, "rb") as f:
             restored = _preloaded_dill.load(f)
+        missing = []
+        for alias, name in restored.pop("__greed_modules__", {}).items():
+            try:
+                __import__(name)
+                restored[alias] = sys.modules[name]
+            except Exception:
+                missing.append(name)
         session_globals.update(restored)
         session_globals["__builtins__"] = builtins  # always re-inject
         user_vars = [k for k in restored if not k.startswith("_")]
-        emit({"type": "restore_result", "vars": user_vars, "error": None})
+        emit({"type": "restore_result", "vars": user_vars, "error": None,
+              "warning": f"not importable here, skipped: {', '.join(missing)}" if missing else None})
     except Exception as e:
         emit({"type": "restore_result", "vars": [], "error": str(e)})
 

@@ -31,7 +31,7 @@ def call(method, path, body=None, key=None, admin=False):
 
 
 def check(name, ok, detail=""):
-    print(("ok   " if ok else "FAIL ") + name + ("" if ok else f"  {detail}"[:400]))
+    print(("ok   " if ok else "FAIL ") + name + ("" if ok else "  ..." + str(detail)[-700:]))
     if not ok:
         failures.append(name)
 
@@ -89,8 +89,9 @@ run(A, sid, "import os\nos.remove('.greed-checkpoint.dill')\nsecret = 'kept'")
 st, ck = call("POST", f"/session/{sid}/checkpoint", {"name": "e2e"}, A)
 check("checkpoint", st == 200 and ck.get("checkpoint_id") and not ck.get("error"), ck)
 st, s2 = call("POST", "/session/create", {"checkpoint_id": ck.get("checkpoint_id")}, A)
+check("restore skips a module missing in the new session", not s2.get("restore_error"), s2)
 r = run(A, s2["session_id"], "secret")
-check("restore into new session", "kept" in (r.get("result") or ""), (s2, r))
+check("restored variable", "kept" in (r.get("result") or ""), r)
 
 check("other key can't execute", call("POST", f"/session/{sid}/execute", {"code": "1"}, B)[0] == 404)
 check("other key can't read files", call("GET", f"/session/{sid}/output/data.csv", key=B)[0] == 404)
