@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Ephemeral ML sandbox for LLM agents — run PyTorch code via API"
 authors = ["Aditya Khalkar"]
+license = "MIT"
 
 [dependencies]
 # Web framework

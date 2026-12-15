@@ -205,3 +205,7 @@ docs/cuntext/      LLM-facing API docs served at /v1/llms.cuntext
 - The 2 GB address-space limit is not a true RAM cap. cgroup memory limits are next.
 - Per-plan `max_execution_secs` is not enforced yet; every execution gets 30 s.
 - Packages installed with `/install` are re-installed for each new session.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
